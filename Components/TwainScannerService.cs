@@ -123,7 +123,10 @@ namespace TwainScanner.Components
                             }
                             catch (Exception ex) { Program.Log($"[TWAIN] DataTransferred error: {ex.Message}"); }
                         };
-                        session.TransferError += (s, e) => Program.Log($"[TWAIN] TransferError: {e.Exception?.Message}");
+                        session.TransferError += (s, e) =>
+                        {
+                            Program.Log($"[TWAIN] TransferError: {e.Exception?.Message} | ReturnCode={e.ReturnCode} SessionState={session.State}");
+                        };
                         session.SourceDisabled += (s, e) =>
                         {
                             Program.Log($"[TWAIN] SourceDisabled pages={pages.Count}");
@@ -175,6 +178,19 @@ namespace TwainScanner.Components
                             try { ds.Capabilities.CapAutoFeed.SetValue(BoolType.True); } catch { }
                         }
                         Program.Log($"[TWAIN] Caps set. feeder={hasFeeder}");
+
+                        // Check feeder loaded before Enable
+                        try
+                        {
+                            bool loaded = ds.Capabilities.CapFeederLoaded.GetCurrent() == BoolType.True;
+                            Program.Log($"[TWAIN] CapFeederLoaded={loaded}");
+                            if (!loaded) throw new Exception("No paper in feeder (CapFeederLoaded=False)");
+                        }
+                        catch (Exception ex) when (ex.Message.Contains("No paper"))
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) { Program.Log($"[TWAIN] CapFeederLoaded check skipped: {ex.Message}"); }
 
                         var enableRc = ds.Enable(SourceEnableMode.NoUI, false, IntPtr.Zero);
                         Program.Log($"[TWAIN] Enable rc={enableRc}");
@@ -283,11 +299,9 @@ namespace TwainScanner.Components
 
         private static TwainSession CreateSession()
         {
-            // new DSM = twaindsm.dll = callback2, no window handle needed
-            // old DSM = twain_32.dll = requires message loop with window handle
-            // Try new DSM first; if not found NTwain will fall back to old DSM
-            NTwain.PlatformInfo.Current.PreferNewDSM = System.IO.File.Exists(
-                System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SystemX86), "twaindsm.dll"));
+            // old DSM (twain_32.dll) works better with HP ScanJet Pro 2000 s1
+            // new DSM (twaindsm.dll) causes TransferError=Failure with HP driver
+            NTwain.PlatformInfo.Current.PreferNewDSM = false;
             
             var appId = TWIdentity.CreateFromAssembly(DataGroups.Image, typeof(TwainScannerService).Assembly);
             var session = new TwainSession(appId);
