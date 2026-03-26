@@ -1,0 +1,5 @@
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Hewlett-Packard\ScanJet\Settings]
+"DisableErrorDialogs"=dword:00000001
+"SuppressNotifications"=dword:00000001
