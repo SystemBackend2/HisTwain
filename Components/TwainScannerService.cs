@@ -74,146 +74,93 @@ namespace TwainScanner.Components
 
                 var scanThread = new Thread(() =>
                 {
-                    DataSource? ds = null;
-                    TwainSession? session = null;
                     try
                     {
-                        session = CreateSession();
-                        var openRc = session.Open();
-                        Program.Log($"[TWAIN] session.Open={openRc}");
-                        if (openRc != ReturnCode.Success)
-                            throw new Exception($"DSM open failed: {openRc}");
+                        // Resolve scanner name once using a temporary session
+                        string scannerName = ResolveScannerName(param.scannerID);
+                        if (scannerName == null) throw new Exception($"Scanner not found: {param.scannerID}");
+                        Program.Log($"[TWAIN] Resolved scanner: {scannerName}");
 
-                        var sources = session.GetSources().ToList();
-                        // Non-WIA list only — same as GetAllDevices so index matches
-                        var twainSources = sources.Where(s =>
-                            !s.Name.StartsWith("WIA-", StringComparison.OrdinalIgnoreCase) &&
-                            !s.Name.Equals("HP TWAIN USB", StringComparison.OrdinalIgnoreCase)).ToList();
-                        Program.Log($"[TWAIN] Sources count={sources.Count} twain={twainSources.Count}");
+                        var pixelType = colorMode == 1 ? PixelType.BlackWhite : colorMode == 2 ? PixelType.Gray : PixelType.RGB;
 
-                        // Find scanner by index (1-based, non-WIA) or name
-                        if (int.TryParse(param.scannerID, out int idx) && idx >= 1 && idx <= twainSources.Count)
-                            ds = twainSources[idx - 1];
-                        else
-                            ds = twainSources.FirstOrDefault(s => s.Name.Equals(param.scannerID, StringComparison.OrdinalIgnoreCase))
-                              ?? twainSources.FirstOrDefault(s => s.Name.Contains(param.scannerID ?? "", StringComparison.OrdinalIgnoreCase));
-
-                        if (ds == null) throw new Exception($"Scanner not found: {param.scannerID}");
-
-                        // Setup event handlers BEFORE ds.Open() — new DSM uses callback2 which fires immediately
-                        var scanDone = new ManualResetEventSlim(false);
-                        session.TransferReady += (s, e) =>
+                        // HP driver: new session per page — loop until feeder empty or open/enable fails
+                        for (int pageLoop = 0; pageLoop < 200; pageLoop++)
                         {
-                            Program.Log($"[TWAIN] TransferReady pending={e.PendingTransferCount}");
-                            e.CancelAll = false;
-                        };
-                        session.DataTransferred += (s, e) =>
-                        {
+                            int pagesBefore = pages.Count;
+                            var pageDone = new ManualResetEventSlim(false);
+                            DataSource? ds = null;
+                            TwainSession? session = null;
                             try
                             {
-                                byte[]? jpg = null;
-                                if (e.NativeData != IntPtr.Zero)
-                                    jpg = NativeToBitmapJpeg(e.NativeData);
-                                else
+                                session = CreateSession();
+                                var openRc = session.Open();
+                                if (openRc != ReturnCode.Success) { Program.Log($"[TWAIN] session.Open={openRc} — done"); break; }
+
+                                var sources = session.GetSources().ToList();
+                                ds = sources.FirstOrDefault(s => s.Name.Equals(scannerName, StringComparison.OrdinalIgnoreCase));
+                                if (ds == null) { Program.Log("[TWAIN] DS not found in new session — done"); break; }
+
+                                session.TransferReady += (s, e) => { Program.Log($"[TWAIN] TransferReady pending={e.PendingTransferCount}"); e.CancelAll = false; };
+                                session.DataTransferred += (s, e) =>
                                 {
-                                    var imgStream = e.GetNativeImageStream();
-                                    if (imgStream != null) { using var ms = new MemoryStream(); imgStream.CopyTo(ms); jpg = ConvertToJpeg(ms.ToArray()); }
+                                    try
+                                    {
+                                        byte[]? jpg = null;
+                                        if (e.NativeData != IntPtr.Zero) jpg = NativeToBitmapJpeg(e.NativeData);
+                                        else { var imgStream = e.GetNativeImageStream(); if (imgStream != null) { using var ms = new MemoryStream(); imgStream.CopyTo(ms); jpg = ConvertToJpeg(ms.ToArray()); } }
+                                        if (jpg != null && jpg.Length > 0) { pages.Add(jpg); Program.Log($"[TWAIN] Page {pages.Count} received size={jpg.Length}"); }
+                                    }
+                                    catch (Exception ex) { Program.Log($"[TWAIN] DataTransferred error: {ex.Message}"); }
+                                };
+                                session.TransferError += (s, e) => Program.Log($"[TWAIN] TransferError: {e.Exception?.Message} | rc={e.ReturnCode}");
+                                session.SourceDisabled += (s, e) => { Program.Log($"[TWAIN] SourceDisabled pages={pages.Count}"); pageDone.Set(); };
+
+                                var dsRc = ds.Open();
+                                Program.Log($"[TWAIN] ds.Open={dsRc} ({ds.Name}) loop={pageLoop}");
+                                if (dsRc != ReturnCode.Success)
+                                {
+                                    Program.Log("[TWAIN] ds.Open failed — ADF empty, done");
+                                    break;
                                 }
-                                if (jpg != null && jpg.Length > 0) { pages.Add(jpg); Program.Log($"[TWAIN] Page {pages.Count} received size={jpg.Length}"); }
-                            }
-                            catch (Exception ex) { Program.Log($"[TWAIN] DataTransferred error: {ex.Message}"); }
-                        };
-                        session.TransferError += (s, e) =>
-                        {
-                            Program.Log($"[TWAIN] TransferError: {e.Exception?.Message} | ReturnCode={e.ReturnCode} SessionState={session.State}");
-                        };
-                        session.SourceDisabled += (s, e) =>
-                        {
-                            Program.Log($"[TWAIN] SourceDisabled pages={pages.Count}");
-                            scanDone.Set();
-                        };
 
-                        var dsRc = ds.Open();
-                        Program.Log($"[TWAIN] ds.Open={dsRc} ({ds.Name})");
-                        if (dsRc != ReturnCode.Success)
-                        {
-                            // Fallback: try other sources (skip WIA and already-tried one)
-                            var tried = ds;
-                            ds = null;
-                            foreach (var c in sources)
+                                try { ds.Capabilities.CapIndicators.SetValue(BoolType.False); } catch { }
+                                try { ds.Capabilities.ICapXResolution.SetValue(new TWFix32 { Whole = (short)resolution }); } catch { }
+                                try { ds.Capabilities.ICapYResolution.SetValue(new TWFix32 { Whole = (short)resolution }); } catch { }
+                                try { ds.Capabilities.CapXferCount.SetValue(1); } catch { } // 1 page per session for HP
+                                try { ds.Capabilities.ICapPixelType.SetValue(pixelType); } catch { }
+                                SetPaperSize(ds, param.paperSize);
+                                try { ds.Capabilities.CapDuplexEnabled.SetValue(isDuplex ? BoolType.True : BoolType.False); } catch { }
+                                bool hasFeeder = false;
+                                try { hasFeeder = ds.Capabilities.CapFeederEnabled.IsSupported; } catch { }
+                                if (hasFeeder) { try { ds.Capabilities.CapFeederEnabled.SetValue(BoolType.True); } catch { } try { ds.Capabilities.CapAutoFeed.SetValue(BoolType.True); } catch { } }
+                                Program.Log($"[TWAIN] Caps set loop={pageLoop} feeder={hasFeeder}");
+
+                                var enableRc = ds.Enable(SourceEnableMode.NoUI, false, IntPtr.Zero);
+                                Program.Log($"[TWAIN] Enable loop={pageLoop} rc={enableRc}");
+                                if (enableRc != ReturnCode.Success)
+                                {
+                                    Program.Log("[TWAIN] Enable failed — ADF empty, done");
+                                    break;
+                                }
+
+                                var deadline = DateTime.Now.AddSeconds(30);
+                                while (!pageDone.IsSet && DateTime.Now < deadline) { Application.DoEvents(); Thread.Sleep(20); }
+                                if (!pageDone.IsSet) { Program.Log("[TWAIN] Page timeout"); break; }
+
+                                if (pages.Count == pagesBefore) { Program.Log("[TWAIN] No new page — ADF done"); break; }
+                                Program.Log($"[TWAIN] Page loop={pageLoop} ok, total={pages.Count}");
+                            }
+                            finally
                             {
-                                if (c.Name.StartsWith("WIA-", StringComparison.OrdinalIgnoreCase)) continue;
-                                if (c == tried) continue;
-                                if (c.Open() == ReturnCode.Success) { ds = c; break; }
+                                try { ds?.Close(); } catch { }
+                                try { session?.Close(); } catch { }
+                                try { session?.ForceStepDown(2); } catch { }
                             }
-                            if (ds == null) throw new Exception("No scanner could be opened.");
-                            Program.Log($"[TWAIN] Fallback: {ds.Name}");
+                            Thread.Sleep(300);
                         }
-
-                        // Set capabilities once
-                        // Suppress driver UI popups — CapIndicators=False (progress bar), CapUIControllable check
-                        try
-                        {
-                            bool uiCtrl = ds.Capabilities.CapUIControllable.IsSupported;
-                            Program.Log($"[TWAIN] CapUIControllable={uiCtrl}");
-                        } catch { }
-                        try
-                        {
-                            ds.Capabilities.CapIndicators.SetValue(BoolType.False);
-                            Program.Log("[TWAIN] CapIndicators=False OK");
-                        }
-                        catch (Exception ex) { Program.Log($"[TWAIN] CapIndicators failed: {ex.Message}"); }
-                        try { ds.Capabilities.ICapXResolution.SetValue(new TWFix32 { Whole = (short)resolution }); } catch { }
-                        try { ds.Capabilities.ICapYResolution.SetValue(new TWFix32 { Whole = (short)resolution }); } catch { }
-                        try { ds.Capabilities.CapXferCount.SetValue(-1); } catch { }
-                        var pixelType = colorMode == 1 ? PixelType.BlackWhite : colorMode == 2 ? PixelType.Gray : PixelType.RGB;
-                        try { ds.Capabilities.ICapPixelType.SetValue(pixelType); } catch { }
-                        SetPaperSize(ds, param.paperSize);
-                        try { ds.Capabilities.CapDuplexEnabled.SetValue(isDuplex ? BoolType.True : BoolType.False); } catch { }
-                        bool hasFeeder = false;
-                        try { hasFeeder = ds.Capabilities.CapFeederEnabled.IsSupported; } catch { }
-                        if (hasFeeder)
-                        {
-                            try { ds.Capabilities.CapFeederEnabled.SetValue(BoolType.True); } catch { }
-                            try { ds.Capabilities.CapAutoFeed.SetValue(BoolType.True); } catch { }
-                        }
-                        Program.Log($"[TWAIN] Caps set. feeder={hasFeeder}");
-
-                        // Check feeder loaded before Enable
-                        try
-                        {
-                            bool loaded = ds.Capabilities.CapFeederLoaded.GetCurrent() == BoolType.True;
-                            Program.Log($"[TWAIN] CapFeederLoaded={loaded}");
-                            if (!loaded) throw new Exception("No paper in feeder (CapFeederLoaded=False)");
-                        }
-                        catch (Exception ex) when (ex.Message.Contains("No paper"))
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) { Program.Log($"[TWAIN] CapFeederLoaded check skipped: {ex.Message}"); }
-
-                        var enableRc = ds.Enable(SourceEnableMode.NoUI, false, IntPtr.Zero);
-                        Program.Log($"[TWAIN] Enable rc={enableRc}");
-                        if (enableRc != ReturnCode.Success)
-                            throw new Exception($"Scanner enable failed: {enableRc}");
-
-                        // Pump message loop until scan complete or timeout
-                        var deadline = DateTime.Now.AddSeconds(120);
-                        while (!scanDone.IsSet && DateTime.Now < deadline)
-                        {
-                            Application.DoEvents();
-                            Thread.Sleep(20);
-                        }
-                        if (!scanDone.IsSet) Program.Log("[TWAIN] Scan timeout");
                     }
                     catch (Exception ex) { scanEx = ex; Program.Log($"[TWAIN] Error: {ex.Message}"); }
-                    finally
-                    {
-                        try { ds?.Close(); } catch { }
-                        try { session?.Close(); } catch { }
-                        try { session?.ForceStepDown(2); } catch { }
-                        allDone.Set();
-                    }
+                    finally { allDone.Set(); }
                 });
                 scanThread.SetApartmentState(ApartmentState.STA);
                 scanThread.Start();
@@ -247,6 +194,44 @@ namespace TwainScanner.Components
                 _scanLock.Release();
                 Program.Log("[TWAIN] Scan lock released");
             }
+        }
+
+        private static string ResolveScannerName(string? scannerID)
+        {
+            string? name = null;
+            var done = new ManualResetEventSlim(false);
+            var t = new Thread(() =>
+            {
+                TwainSession? session = null;
+                try
+                {
+                    session = CreateSession();
+                    if (session.Open() != ReturnCode.Success) return;
+                    var sources = session.GetSources().ToList();
+                    var twainSources = sources.Where(s =>
+                        !s.Name.StartsWith("WIA-", StringComparison.OrdinalIgnoreCase) &&
+                        !s.Name.Equals("HP TWAIN USB", StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (int.TryParse(scannerID, out int idx) && idx >= 1 && idx <= twainSources.Count)
+                        name = twainSources[idx - 1].Name;
+                    else
+                        name = twainSources.FirstOrDefault(s => s.Name.Equals(scannerID, StringComparison.OrdinalIgnoreCase))?.Name
+                            ?? twainSources.FirstOrDefault(s => s.Name.Contains(scannerID ?? "", StringComparison.OrdinalIgnoreCase))?.Name;
+                    // fallback: try all sources (including WIA-skipped) if still not found
+                    if (name == null)
+                        name = sources.FirstOrDefault(s => s.Name.Contains(scannerID ?? "", StringComparison.OrdinalIgnoreCase))?.Name;
+                }
+                catch { }
+                finally
+                {
+                    try { session?.Close(); } catch { }
+                    try { session?.ForceStepDown(2); } catch { }
+                    done.Set();
+                }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            done.Wait(TimeSpan.FromSeconds(10));
+            return name!;
         }
 
         private static bool CheckFeederLoaded(string? scannerID, int pagesScanned)
